@@ -141,7 +141,8 @@ export async function execute(interaction: ChatInputCommandInteraction, fetcher:
 
   await interaction.deferReply();
 
-  const skills = await fetchSkills(params, fetcher);
+  // Evolved skills belong to a uma, so /uma shows them and /skills leaves them out.
+  const skills = (await fetchSkills(params, fetcher)).filter((s) => s.rarity !== 'evolution');
 
   if (skills.length === 0) {
     await interaction.editReply({ content: 'No skills found matching those filters.' });

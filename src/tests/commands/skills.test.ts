@@ -287,3 +287,30 @@ describe('execute', () => {
     });
   });
 });
+
+describe('evolved skills', () => {
+  it('leaves evolved skills out of the results', async () => {
+    const interaction = makeInteraction();
+    await execute(
+      interaction,
+      makeFetcher([
+        mockSkill({ id: 1, name: 'Speed Boost' }),
+        mockSkill({ id: 2, name: 'Evolved Boost', rarity: 'evolution' }),
+      ]),
+    );
+    const { embeds } = vi.mocked(interaction.editReply).mock.calls[0][0] as {
+      embeds: { toJSON(): { description?: string } }[];
+    };
+    const description = embeds[0].toJSON().description ?? '';
+    expect(description).toContain('Speed Boost');
+    expect(description).not.toContain('Evolved Boost');
+  });
+
+  it('says nothing was found when only evolved skills match', async () => {
+    const interaction = makeInteraction();
+    await execute(interaction, makeFetcher([mockSkill({ rarity: 'evolution' })]));
+    expect(interaction.editReply).toHaveBeenCalledWith({
+      content: 'No skills found matching those filters.',
+    });
+  });
+});
