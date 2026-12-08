@@ -6,8 +6,8 @@ import {
   MessageFlags,
 } from 'discord.js';
 import * as dotenvFlow from 'dotenv-flow';
-import { fetchUmaIndex, fetchSkillIndex, fetchCardIndex } from './api/client';
-import { umaCache, skillCache, cardCache } from './cache';
+import { fetchUmaIndex, fetchSkillIndex, fetchCardIndex, fetchSkills } from './api/client';
+import { umaCache, skillCache, cardCache, releasedEvoSkillIds } from './cache';
 import * as umaCommand from './commands/uma';
 import * as umasCommand from './commands/umas';
 import * as skillCommand from './commands/skill';
@@ -43,17 +43,21 @@ const client = new Client({
 });
 
 async function populateCache() {
-  const [umas, skills, cards] = await Promise.all([
+  const [umas, skills, cards, releasedEvos] = await Promise.all([
     fetchUmaIndex(),
     fetchSkillIndex(),
     fetchCardIndex(),
+    fetchSkills({ rarity: 'evolution' }),
   ]);
 
   umas.forEach((uma) => umaCache.set(uma.id, uma));
   skills.forEach((skill) => skillCache.set(skill.id, skill));
   cards.forEach((card) => cardCache.set(card.support_id, card));
+  releasedEvos.forEach((skill) => releasedEvoSkillIds.add(skill.id));
 
-  console.log(`Cached ${umaCache.size} umas, ${skillCache.size} skills, ${cardCache.size} cards`);
+  console.log(
+    `Cached ${umaCache.size} umas, ${skillCache.size} skills, ${cardCache.size} cards, ${releasedEvoSkillIds.size} released evolved skills`,
+  );
 }
 
 client.once('clientReady', async () => {

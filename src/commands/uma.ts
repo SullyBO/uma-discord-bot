@@ -13,9 +13,9 @@ import {
   StringSelectMenuBuilder,
   StringSelectMenuOptionBuilder,
 } from 'discord.js';
-import { cardCache, umaCache } from '../cache';
+import { cardCache, releasedEvoSkillIds, skillCache, umaCache } from '../cache';
 import { fetchUmaById, Fetcher } from '../api/client';
-import { UmaDetail, UmaIndex } from '../types';
+import { UmaDetail, UmaIndex, UmaSkillEntry } from '../types';
 import { formatUmaVersion } from '../utils/formatters';
 import { renderSkill } from './skill';
 
@@ -26,8 +26,30 @@ export const data = new SlashCommandBuilder()
     option.setName('name').setDescription('The umamusume to look up').setRequired(true),
   );
 
+// Evolved skills have their own page (buildEvolvedSkillsEmbed), so they aren't listed here.
 const ACQUISITION_ORDER = ['Unique', 'Innate', 'Awakening', 'Event'];
-// Simply add `Evolution` at the end of the array to enable evo skills once they're in global
+
+export type UmaPage = 'details' | 'skills' | 'evolved';
+
+function isEvolution(skill: UmaSkillEntry): boolean {
+  return skill.acquisition.toLowerCase() === 'evolution';
+}
+
+// The uma's evolved skills that are out on global, as they appear on the evolved skills page.
+export function releasedEvolvedSkills(
+  detail: UmaDetail,
+  released: ReadonlySet<number> = releasedEvoSkillIds,
+): UmaSkillEntry[] {
+  return detail.skills.filter((s) => isEvolution(s) && released.has(s.id));
+}
+
+// The name of the skill an evolved skill evolves from: the uma's own skill list first, then the
+// cached index of every skill.
+export function evolvedFromName(detail: UmaDetail, skill: UmaSkillEntry): string {
+  if (skill.evolved_from === null) return 'Unknown skill';
+  const own = detail.skills.find((s) => s.id === skill.evolved_from && !isEvolution(s));
+  return own?.name ?? skillCache.get(skill.evolved_from)?.name ?? 'Unknown skill';
+}
 
 const EASTER_EGG = '1440759949436125266';
 
@@ -108,21 +130,78 @@ export function buildSkillsEmbed(detail: UmaDetail): EmbedBuilder {
     .addFields(...skillFields);
 }
 
-export function buildPageRow(currentPage: 'details' | 'skills'): ActionRowBuilder<ButtonBuilder> {
-  const toggleButton = new ButtonBuilder()
-    .setCustomId('uma_toggle')
-    .setLabel(currentPage === 'details' ? 'View Skills' : 'View Details')
-    .setStyle(ButtonStyle.Secondary);
+export function buildEvolvedSkillsEmbed(
+  detail: UmaDetail,
+  released: ReadonlySet<number> = releasedEvoSkillIds,
+): EmbedBuilder {
+  const lines = releasedEvolvedSkills(detail, released).map(
+    (skill) => `${evolvedFromName(detail, skill)} → ${skill.name}`,
+  );
 
-  if (currentPage === 'skills') {
-    const browseButton = new ButtonBuilder()
-      .setCustomId('uma_skill_browse')
-      .setLabel('View a Skill')
-      .setStyle(ButtonStyle.Primary);
-    return new ActionRowBuilder<ButtonBuilder>().addComponents(toggleButton, browseButton);
+  const slug = detail.name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '');
+  const url = `https://gametora.com/umamusume/characters/${detail.id}-${slug}`;
+
+  return new EmbedBuilder()
+    .setTitle(detail.name)
+    .setURL(url)
+    .setDescription(formatUmaVersion(detail.subtitle) + ' ' + formatReleaseDate(detail))
+    .setFooter({ text: 'Uma Evolved Skills page     source: gametora' })
+    .addFields({
+      name: 'Evolved Skills',
+      value: `\`\`\`${lines.join('\n')}\`\`\``,
+      inline: false,
+    });
+}
+
+// The toggle flips between details and skills; from the evolved page it goes back to details.
+// The evolved skills button only shows when the uma has released evolved skills.
+export function buildPageRow(
+  currentPage: UmaPage,
+  hasEvolved = false,
+): ActionRowBuilder<ButtonBuilder> {
+  const buttons = [
+    new ButtonBuilder()
+      .setCustomId('uma_toggle')
+      .setLabel(currentPage === 'details' ? 'View Skills' : 'View Details')
+      .setStyle(ButtonStyle.Secondary),
+  ];
+
+  if (hasEvolved && currentPage !== 'evolved') {
+    buttons.push(
+      new ButtonBuilder()
+        .setCustomId('uma_evolved')
+        .setLabel('View Evolved Skills')
+        .setStyle(ButtonStyle.Secondary),
+    );
   }
 
-  return new ActionRowBuilder<ButtonBuilder>().addComponents(toggleButton);
+  if (currentPage !== 'details') {
+    buttons.push(
+      new ButtonBuilder()
+        .setCustomId('uma_skill_browse')
+        .setLabel('View a Skill')
+        .setStyle(ButtonStyle.Primary),
+    );
+  }
+
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons);
+}
+
+function buildPage(page: UmaPage, detail: UmaDetail, released: ReadonlySet<number>): EmbedBuilder {
+  if (page === 'skills') return buildSkillsEmbed(detail);
+  if (page === 'evolved') return buildEvolvedSkillsEmbed(detail, released);
+  return buildDetailsEmbed(detail);
+}
+
+// The opening page of a uma: the details embed and its buttons.
+function openingPage(detail: UmaDetail, released: ReadonlySet<number>) {
+  return {
+    embeds: [buildDetailsEmbed(detail)],
+    components: [buildPageRow('details', releasedEvolvedSkills(detail, released).length > 0)],
+  };
 }
 
 async function attachToggleCollector(
@@ -130,41 +209,50 @@ async function attachToggleCollector(
   userId: string,
   detail: UmaDetail,
   fetcher: Fetcher = fetch,
+  released: ReadonlySet<number> = releasedEvoSkillIds,
 ): Promise<void> {
-  let currentPage: 'details' | 'skills' = 'details';
+  let currentPage: UmaPage = 'details';
 
   const nonEvoSkills = Array.from(
-    new Map(
-      detail.skills
-        .filter(
-          (s) => s.acquisition.charAt(0).toUpperCase() + s.acquisition.slice(1) !== 'Evolution',
-        )
-        .map((s) => [s.id, s]),
-    ).values(),
+    new Map(detail.skills.filter((s) => !isEvolution(s)).map((s) => [s.id, s])).values(),
   );
+  const evolvedSkills = releasedEvolvedSkills(detail, released);
+  const hasEvolved = evolvedSkills.length > 0;
 
   const collector = message.createMessageComponentCollector({
     componentType: ComponentType.Button,
     filter: (i) =>
-      (i.customId === 'uma_toggle' || i.customId === 'uma_skill_browse') && i.user.id === userId,
+      ['uma_toggle', 'uma_evolved', 'uma_skill_browse'].includes(i.customId) &&
+      i.user.id === userId,
     time: 120_000,
   });
 
   collector.on('collect', async (i) => {
-    if (i.customId === 'uma_toggle') {
-      currentPage = currentPage === 'details' ? 'skills' : 'details';
-      const embed =
-        currentPage === 'details' ? buildDetailsEmbed(detail) : buildSkillsEmbed(detail);
-      await i.update({ embeds: [embed], components: [buildPageRow(currentPage)] });
+    if (i.customId === 'uma_toggle' || i.customId === 'uma_evolved') {
+      if (i.customId === 'uma_evolved') currentPage = 'evolved';
+      else currentPage = currentPage === 'details' ? 'skills' : 'details';
+      await i.update({
+        embeds: [buildPage(currentPage, detail, released)],
+        components: [buildPageRow(currentPage, hasEvolved)],
+      });
       return;
     }
 
     if (i.customId === 'uma_skill_browse') {
-      const options = nonEvoSkills
-        .slice(0, 25)
-        .map((skill) =>
-          new StringSelectMenuOptionBuilder().setLabel(skill.name).setValue(String(skill.id)),
-        );
+      // The menu lists the skills of the page it was opened from.
+      const options =
+        currentPage === 'evolved'
+          ? evolvedSkills.slice(0, 25).map((skill) =>
+              new StringSelectMenuOptionBuilder()
+                .setLabel(skill.name)
+                .setDescription(`Evolves from ${evolvedFromName(detail, skill)}`.slice(0, 100))
+                .setValue(String(skill.id)),
+            )
+          : nonEvoSkills
+              .slice(0, 25)
+              .map((skill) =>
+                new StringSelectMenuOptionBuilder().setLabel(skill.name).setValue(String(skill.id)),
+              );
 
       const select = new StringSelectMenuBuilder()
         .setCustomId('uma_skill_select')
@@ -209,20 +297,21 @@ export async function renderUma(
   interaction: RepliableInteraction,
   umaId: number,
   fetcher: Fetcher = fetch,
+  released: ReadonlySet<number> = releasedEvoSkillIds,
 ): Promise<void> {
   const detail = await fetchUmaById(umaId, fetcher);
   const message = await interaction.followUp({
-    embeds: [buildDetailsEmbed(detail)],
-    components: [buildPageRow('details')],
+    ...openingPage(detail, released),
     flags: MessageFlags.Ephemeral,
   });
-  await attachToggleCollector(message, interaction.user.id, detail, fetcher);
+  await attachToggleCollector(message, interaction.user.id, detail, fetcher, released);
 }
 
 export async function execute(
   interaction: ChatInputCommandInteraction,
   cache: Collection<number, UmaIndex> = umaCache,
   fetcher: Fetcher = fetch,
+  released: ReadonlySet<number> = releasedEvoSkillIds,
 ) {
   const query = interaction.options.getString('name', true).toLowerCase();
 
@@ -248,12 +337,9 @@ export async function execute(
   if (matches.size === 1) {
     await interaction.deferReply();
     const detail = await fetchUmaById(matches.first()!.id, fetcher);
-    await interaction.editReply({
-      embeds: [buildDetailsEmbed(detail)],
-      components: [buildPageRow('details')],
-    });
+    await interaction.editReply(openingPage(detail, released));
     const message = await interaction.fetchReply();
-    await attachToggleCollector(message, interaction.user.id, detail, fetcher);
+    await attachToggleCollector(message, interaction.user.id, detail, fetcher, released);
     return;
   }
 
@@ -290,11 +376,8 @@ export async function execute(
     await i.deferUpdate();
     const detail = await fetchUmaById(Number(i.values[0]), fetcher);
     await interaction.deleteReply();
-    const followUp = await interaction.followUp({
-      components: [buildPageRow('details')],
-      embeds: [buildDetailsEmbed(detail)],
-    });
-    await attachToggleCollector(followUp, interaction.user.id, detail, fetcher);
+    const followUp = await interaction.followUp(openingPage(detail, released));
+    await attachToggleCollector(followUp, interaction.user.id, detail, fetcher, released);
   } catch {
     try {
       await interaction.editReply({ content: 'Timed out.', components: [] });

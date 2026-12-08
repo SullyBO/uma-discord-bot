@@ -1,6 +1,13 @@
 import { describe, it, expect, vi } from 'vitest';
 import { Collection, ChatInputCommandInteraction } from 'discord.js';
-import { execute, buildDetailsEmbed, buildSkillsEmbed, buildPageRow } from '../../commands/uma';
+import {
+  execute,
+  buildDetailsEmbed,
+  buildSkillsEmbed,
+  buildPageRow,
+  buildEvolvedSkillsEmbed,
+  releasedEvolvedSkills,
+} from '../../commands/uma';
 import { UmaIndex, UmaDetail } from '../../types';
 import { Fetcher } from '../../api/client';
 import type { APIButtonComponentWithCustomId } from 'discord.js';
@@ -390,5 +397,149 @@ describe('execute', () => {
       await handlers['end'](undefined);
       expect(followUpMessage.edit).toHaveBeenCalledWith({ components: [] });
     });
+  });
+});
+
+// Special Week with two evolved skills: one out on global (id 5), one JP-only for now (id 6).
+const evoDetail: UmaDetail = {
+  ...mockUmaDetail,
+  skills: [
+    ...mockUmaDetail.skills,
+    {
+      id: 5,
+      name: 'Evolved Unique',
+      category: 'speed',
+      rarity: 'evolution',
+      sp_cost: 0,
+      acquisition: 'evolution',
+      evolved_from: 1,
+    },
+    {
+      id: 6,
+      name: 'JP Evolved Innate',
+      category: 'speed',
+      rarity: 'evolution',
+      sp_cost: 0,
+      acquisition: 'evolution',
+      evolved_from: 3,
+    },
+  ],
+};
+const released = new Set([5]);
+
+function customIds(row: ReturnType<typeof buildPageRow>): string[] {
+  return row.toJSON().components.map((c) => (c as APIButtonComponentWithCustomId).custom_id);
+}
+
+describe('evolved skills', () => {
+  it('lists only the released evolved skills', () => {
+    expect(releasedEvolvedSkills(evoDetail, released).map((s) => s.id)).toEqual([5]);
+  });
+
+  it('shows each released evolved skill after the skill it evolves from', () => {
+    const fields = buildEvolvedSkillsEmbed(evoDetail, released).toJSON().fields ?? [];
+    expect(fields[0].value).toContain('Unique Skill → Evolved Unique');
+    expect(fields[0].value).not.toContain('JP Evolved Innate');
+  });
+
+  it('keeps evolved skills off the skills page', () => {
+    const fields = buildSkillsEmbed(evoDetail).toJSON().fields ?? [];
+    expect(fields.map((f) => f.value).join()).not.toContain('Evolved');
+  });
+
+  it('offers the evolved skills button only when there are released evolved skills', () => {
+    expect(customIds(buildPageRow('details', true))).toEqual(['uma_toggle', 'uma_evolved']);
+    expect(customIds(buildPageRow('details', false))).toEqual(['uma_toggle']);
+    expect(customIds(buildPageRow('skills', true))).toEqual([
+      'uma_toggle',
+      'uma_evolved',
+      'uma_skill_browse',
+    ]);
+  });
+
+  it('goes back to details from the evolved page and can browse its skills', () => {
+    const row = buildPageRow('evolved', true);
+    expect(customIds(row)).toEqual(['uma_toggle', 'uma_skill_browse']);
+    expect((row.toJSON().components[0] as APIButtonComponentWithCustomId).label).toBe(
+      'View Details',
+    );
+  });
+
+  it('has no evolved skills button for a uma whose evolved skills are all JP-only', async () => {
+    const { interaction } = makeInteraction('suzuka');
+    await execute(interaction, cache, makeFetcher(evoDetail), new Set());
+    const { components } = vi.mocked(interaction.editReply).mock.calls[0][0] as {
+      components: ReturnType<typeof buildPageRow>[];
+    };
+    expect(customIds(components[0])).toEqual(['uma_toggle']);
+  });
+
+  it('opens the evolved page from its button', async () => {
+    const { interaction, handlers } = makeInteraction('suzuka');
+    await execute(interaction, cache, makeFetcher(evoDetail), released);
+    const { components } = vi.mocked(interaction.editReply).mock.calls[0][0] as {
+      components: ReturnType<typeof buildPageRow>[];
+    };
+    expect(customIds(components[0])).toEqual(['uma_toggle', 'uma_evolved']);
+
+    const click = {
+      customId: 'uma_evolved',
+      user: { id: 'user-123' },
+      update: vi.fn().mockResolvedValue(undefined),
+    };
+    await handlers['collect'](click);
+    const update = click.update.mock.calls[0][0];
+    expect(update.embeds[0].toJSON().footer.text).toContain('Evolved Skills');
+  });
+
+  it('browses only the released evolved skills from the evolved page', async () => {
+    const { interaction, handlers } = makeInteraction('suzuka');
+    await execute(interaction, cache, makeFetcher(evoDetail), released);
+    await handlers['collect']({
+      customId: 'uma_evolved',
+      user: { id: 'user-123' },
+      update: vi.fn().mockResolvedValue(undefined),
+    });
+
+    const browse = {
+      customId: 'uma_skill_browse',
+      user: { id: 'user-123' },
+      reply: vi.fn().mockResolvedValue({
+        resource: {
+          message: { awaitMessageComponent: vi.fn().mockRejectedValue(new Error('timeout')) },
+        },
+      }),
+      editReply: vi.fn().mockResolvedValue(undefined),
+    };
+    await handlers['collect'](browse);
+    const menu = browse.reply.mock.calls[0][0].components[0].toJSON().components[0];
+    expect(menu.options.map((o: { label: string }) => o.label)).toEqual(['Evolved Unique']);
+    expect(menu.options[0].description).toBe('Evolves from Unique Skill');
+  });
+
+  it('browses no evolved skills from the skills page', async () => {
+    const { interaction, handlers } = makeInteraction('suzuka');
+    await execute(interaction, cache, makeFetcher(evoDetail), released);
+    await handlers['collect']({
+      customId: 'uma_toggle',
+      user: { id: 'user-123' },
+      update: vi.fn().mockResolvedValue(undefined),
+    });
+
+    const browse = {
+      customId: 'uma_skill_browse',
+      user: { id: 'user-123' },
+      reply: vi.fn().mockResolvedValue({
+        resource: {
+          message: { awaitMessageComponent: vi.fn().mockRejectedValue(new Error('timeout')) },
+        },
+      }),
+      editReply: vi.fn().mockResolvedValue(undefined),
+    };
+    await handlers['collect'](browse);
+    const menu = browse.reply.mock.calls[0][0].components[0].toJSON().components[0];
+    const labels = menu.options.map((o: { label: string }) => o.label);
+    expect(labels).not.toContain('Evolved Unique');
+    expect(labels).toContain('Unique Skill');
   });
 });
